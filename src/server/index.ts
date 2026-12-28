@@ -7,7 +7,7 @@ import { getTrack, racingLine, TICK_RATE, TRACK_IDS } from '../sim';
 import type { ClientMessage, ServerMessage } from '../net/protocol';
 import { SNAPSHOT_HZ } from '../net/protocol';
 import { snapshotText } from '../net/snapshot';
-import { Room } from '../net/room';
+import { MAX_CUSTOM_TRACK_BYTES, Room } from '../net/room';
 
 const PROD = process.env.NODE_ENV === 'production';
 const PORT = Number(process.env.PORT ?? 47315);
@@ -139,13 +139,33 @@ function disableNagle(ws: WebSocket) {
   sock?.setNoDelay(true);
 }
 
-const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+/** A custom track is the biggest thing a client sends; anything well past that is not ours. */
+const MAX_MESSAGE_BYTES = MAX_CUSTOM_TRACK_BYTES * 2;
+
+/** The request's URL, or null when it makes no sense. */
+function parseUrl(req: IncomingMessage): URL | null {
+  try {
+    return new URL(req.url ?? '/', 'http://x');
+  } catch {
+    return null;
+  }
+}
+
+const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_MESSAGE_BYTES });
 server.on('upgrade', (req, socket, head) => {
-  const url = new URL(req.url ?? '/', 'http://x');
-  if (url.pathname !== '/ws') return;
+  // Without a listener, a dropped or broken connection would take the whole server down.
+  socket.on('error', () => socket.destroy());
+  const url = parseUrl(req);
+  if (url?.pathname !== '/ws') {
+    // In dev, Vite's own hot-reload socket comes in here too.
+    if (PROD || !url) socket.destroy();
+    return;
+  }
   (socket as Socket).setNoDelay?.(true);
   wss.handleUpgrade(req, socket, head, (ws) => {
     disableNagle(ws);
+    // A bad frame ends this connection only ('close' follows and cleans up).
+    ws.on('error', () => ws.terminate());
     const roomId = (url.searchParams.get('room') || 'main').slice(0, 32);
     const client: Client = { id: String(nextId++), room: roomFor(roomId), socket: ws };
     clients.add(client);
@@ -164,6 +184,7 @@ server.on('upgrade', (req, socket, head) => {
       clients.delete(client);
       client.room.leave(client.id);
       if (![...clients].some((c) => c.room === client.room)) {
+        client.room.close();
         rooms.delete(client.room.id);
         sentVersion.delete(client.room);
       }

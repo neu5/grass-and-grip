@@ -1388,6 +1388,29 @@ export function registerTrack(def: TrackDef): void {
   cache.delete(def.id);
 }
 
+/** Built tracks by definition, for `activateTrack`. */
+const built = new WeakMap<TrackDef, Track>();
+
+/**
+ * Make `def` the track its id stands for, building it only once. Online rooms
+ * may race different tracks under one id (two versions of the same editor
+ * track), so each room calls this before it steps its race.
+ */
+export function activateTrack(def: TrackDef): void {
+  if (cache.get(def.id)?.def === def) return;
+  let t = built.get(def);
+  if (!t) built.set(def, (t = buildTrack(def)));
+  custom.set(def.id, def);
+  cache.set(def.id, t);
+}
+
+/** Drop a track nobody races any more. Does nothing if its id now stands for another one. */
+export function releaseTrack(def: TrackDef): void {
+  if (custom.get(def.id) !== def) return;
+  custom.delete(def.id);
+  cache.delete(def.id);
+}
+
 export function hasTrack(id: string | undefined): boolean {
   return !!id && (id in TRACKS || custom.has(id));
 }

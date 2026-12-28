@@ -1,5 +1,8 @@
 import {
+  activateTrack,
+  aiSkill,
   copyFastestLaps,
+  createAiMemory,
   createRace,
   orderGrid,
   DEFAULT_CAR_MODE,
@@ -8,7 +11,7 @@ import {
   lapsDone,
   normalizeRules,
   parseTrackDef,
-  registerTrack,
+  releaseTrack,
   validateTrack,
   parseCarKind,
   parseCarMode,
@@ -33,6 +36,8 @@ export const COUNTDOWN_SECONDS = 5;
 export const MAX_CUSTOM_TRACK_BYTES = 60_000;
 export const RESULTS_TICKS = 6 * TICK_RATE;
 export const MAX_RACE_TICKS = 15 * 60 * TICK_RATE;
+/** Once the first player is home, the others get this long to finish. */
+export const FINISH_GRACE_TICKS = 60 * TICK_RATE;
 const MAX_NAME_LENGTH = 16;
 /** Inputs waiting their turn per player: enough to ride out network jitter, few enough not to add lag. */
 export const MAX_QUEUED_INPUTS = 8;
@@ -121,11 +126,32 @@ export class Room {
       this.lastSeq.delete(id);
       this.queued.delete(id);
       this.applied.delete(id);
-      if (carId !== undefined) delete this.inputs[carId];
+      if (carId !== undefined) {
+        delete this.inputs[carId];
+        this.handToAi(carId);
+      }
       if (this.carOf.size === 0) this.backToLobby();
     }
     this.changed();
     this.maybeStart();
+  }
+
+  /** The AI drives on in a car whose player left, so the race does not wait for it. */
+  private handToAi(carId: number): void {
+    if (!this.race) return;
+    const ai = createAiMemory(0, aiSkill(this.rules.aiLevel, carId));
+    this.race = { ...this.race, cars: this.race.cars.map((c) => (c.id === carId ? { ...c, controller: 'ai' as const, ai } : c)) };
+  }
+
+  /** The last player is gone: let go of what the room holds outside itself. */
+  close(): void {
+    this.useCustomTrack(null);
+  }
+
+  private useCustomTrack(def: TrackDef | null): void {
+    if (this.customTrack) releaseTrack(this.customTrack);
+    this.customTrack = def;
+    if (def) activateTrack(def);
   }
 
   setReady(id: string, ready: boolean): string | null {
@@ -158,13 +184,12 @@ export class Room {
       const def = parseTrackDef(s.customTrack);
       if (!def || JSON.stringify(def).length > MAX_CUSTOM_TRACK_BYTES) return 'That track cannot be used';
       if (validateTrack(def).length) return 'That track has problems; fix them in the editor';
-      registerTrack(def);
-      this.customTrack = def;
+      this.useCustomTrack(def);
       this.trackId = def.id;
     } else if (s.trackId !== undefined) {
       if (!isTrackId(s.trackId)) return 'Unknown track';
       this.trackId = s.trackId;
-      this.customTrack = null;
+      this.useCustomTrack(null);
     }
     if (s.carMode !== undefined) {
       const mode = parseCarMode(s.carMode);
@@ -218,14 +243,16 @@ export class Room {
   /** Advance one sim tick. Returns true when there is a race state to broadcast. */
   tick(): boolean {
     if (!this.race) return false;
+    if (this.customTrack) activateTrack(this.customTrack);
     this.takeInputs();
     this.race = step(this.race, this.inputs);
+    if (this.race.phase === 'racing' && this.outOfTime(this.race)) this.race = { ...this.race, phase: 'finished' };
     if (lapsDone(this.race) !== this.lapsMerged) {
       this.lapsMerged = lapsDone(this.race);
       const id = this.race.trackId;
       this.fastestByTrack[id] = copyFastestLaps([...(this.fastestByTrack[id] ?? []), ...this.race.fastestLaps]);
     }
-    if (this.phase === 'racing' && (this.race.phase === 'finished' || this.race.tick >= MAX_RACE_TICKS)) {
+    if (this.phase === 'racing' && this.race.phase === 'finished') {
       this.phase = 'results';
       this.resultsLeft = RESULTS_TICKS;
       this.changed();
@@ -233,6 +260,12 @@ export class Room {
       this.backToLobby();
     }
     return this.race !== null;
+  }
+
+  /** The race has gone on long enough: far past any real one, or too long after the first player got home. */
+  private outOfTime(race: GameState): boolean {
+    if (race.tick >= MAX_RACE_TICKS) return true;
+    return race.cars.some((c) => c.controller === 'human' && c.finishTick !== null && race.tick - c.finishTick >= FINISH_GRACE_TICKS);
   }
 
   view(): LobbyState {
@@ -282,6 +315,7 @@ export class Room {
     this.players.forEach((p, i) => this.carOf.set(p.id, cars.indexOf(entries[i])));
     this.inputs = {};
     this.lapsMerged = 0;
+    if (this.customTrack) activateTrack(this.customTrack);
     this.race = createRace({
       trackId: this.trackId,
       totalLaps: this.laps,
