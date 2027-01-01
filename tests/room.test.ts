@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CAR_COLORS, MAX_PLAYERS, clampAiCount, clampLaps, parseLaps } from '../src/net/protocol';
-import { COUNTDOWN_SECONDS, RESULTS_TICKS, Room } from '../src/net/room';
-import { TICK_RATE } from '../src/sim';
+import { COUNTDOWN_SECONDS, FINISH_GRACE_TICKS, RESULTS_TICKS, Room } from '../src/net/room';
+import { getTrack, hasTrack, starterTrack, TICK_RATE } from '../src/sim';
 
 const [RED, BLUE, YELLOW, GREEN] = CAR_COLORS;
 
@@ -243,5 +243,71 @@ describe('ready flow', () => {
     room.leave('p0');
     expect(room.phase).toBe('lobby');
     expect(room.race).toBeNull();
+  });
+});
+
+describe('a race that must not get stuck', () => {
+  /** Two humans, no AI, one lap, past the countdown. */
+  function raceOfTwo(): Room {
+    const room = roomWith(RED, BLUE);
+    room.setSettings('p0', { aiCount: 0, laps: 1 });
+    room.setReady('p0', true);
+    room.setReady('p1', true);
+    for (let i = 0; i < (COUNTDOWN_SECONDS + 1) * TICK_RATE; i++) room.tick();
+    return room;
+  }
+  const finish = (room: Room, id: string) => {
+    room.race!.cars[room.carOf.get(id)!].finishTick = room.race!.tick;
+  };
+
+  it('lets the AI drive on for a player who leaves, and does not wait for that car', () => {
+    const room = raceOfTwo();
+    const carId = room.carOf.get('p1')!;
+    const { x, y } = room.race!.cars[carId];
+    room.leave('p1');
+    for (let i = 0; i < 2 * TICK_RATE; i++) room.tick();
+    const car = room.race!.cars[carId];
+    expect(car.controller).toBe('ai');
+    expect(Math.hypot(car.x - x, car.y - y)).toBeGreaterThan(200);
+    finish(room, 'p0');
+    room.tick();
+    expect(room.phase).toBe('results');
+  });
+
+  it('ends a minute after the first player is home, even if another never moves', () => {
+    const room = raceOfTwo();
+    finish(room, 'p0');
+    for (let i = 0; i < FINISH_GRACE_TICKS - 2; i++) room.tick();
+    expect(room.phase).toBe('racing');
+    room.tick();
+    room.tick();
+    expect(room.phase).toBe('results');
+    expect(room.race!.phase).toBe('finished');
+  });
+});
+
+describe('custom tracks in rooms', () => {
+  it('lets two rooms race different tracks under one id, and lets go of them after', () => {
+    const base = starterTrack('custom-same-id', 'Same');
+    const other = { ...base, controlPoints: base.controlPoints.map((p, i) => (i === 4 ? { x: p.x - 40, y: p.y } : p)) };
+    const rooms = [base, other].map((customTrack) => {
+      const room = roomWith(RED);
+      expect(room.setSettings('p0', { customTrack })).toBeNull();
+      return room;
+    });
+    for (const room of rooms) room.setReady('p0', true);
+    const roadPoint = (room: Room) => {
+      room.tick();
+      return getTrack(room.race!.trackId).def.controlPoints[4].x;
+    };
+    for (let i = 0; i < 3; i++) {
+      expect(roadPoint(rooms[0])).toBe(base.controlPoints[4].x);
+      expect(roadPoint(rooms[1])).toBe(other.controlPoints[4].x);
+    }
+    // One room closing leaves the other racing.
+    rooms[1].close();
+    expect(roadPoint(rooms[0])).toBe(base.controlPoints[4].x);
+    rooms[0].close();
+    expect(hasTrack(base.id)).toBe(false);
   });
 });

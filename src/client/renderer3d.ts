@@ -922,13 +922,15 @@ function buildBridge(track: Track, b: Bridge, deckTex: THREE.Texture): THREE.Gro
   return g;
 }
 
-function disposeObject(root: THREE.Object3D) {
+/** Free an object's GPU memory. Three.js does not free a material's textures with it. */
+export function disposeObject(root: THREE.Object3D) {
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
     mesh.geometry?.dispose?.();
-    const mat = mesh.material;
-    if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-    else mat?.dispose?.();
+    for (const mat of [mesh.material ?? []].flat()) {
+      (mat as THREE.MeshStandardMaterial).map?.dispose();
+      mat.dispose();
+    }
   });
 }
 
@@ -1134,6 +1136,8 @@ export class Renderer3D {
     const ctx = this.skids.canvas.getContext('2d')!;
     ctx.clearRect(0, 0, this.skids.canvas.width, this.skids.canvas.height);
     this.skidTexture.needsUpdate = true;
+    // The next race counts its ticks from 0 again.
+    this.skidUploadTick = 0;
     this.camInitialized = false;
     this.puffWait = [];
     this.carPitch = this.carPitch.map(() => 0);
@@ -1227,7 +1231,11 @@ export class Renderer3D {
       this.scene.add(m);
       this.coneMeshes.push(m);
     }
-    while (this.coneMeshes.length > props.length) this.scene.remove(this.coneMeshes.pop()!);
+    while (this.coneMeshes.length > props.length) {
+      const cone = this.coneMeshes.pop()!;
+      this.scene.remove(cone);
+      disposeObject(cone);
+    }
     props.forEach((b, i) => {
       const a = prev.props?.[i] ?? b;
       const x = a.x + (b.x - a.x) * alpha;
@@ -1243,7 +1251,10 @@ export class Renderer3D {
   private syncCars(state: GameState) {
     const keys = state.cars.map((c) => `${c.kind ?? 'rally'}:${c.color}`);
     if (keys.join() === this.carKeys.join()) return;
-    for (const m of this.carMeshes) this.scene.remove(m);
+    for (const m of this.carMeshes) {
+      this.scene.remove(m);
+      disposeObject(m);
+    }
     this.carMeshes = state.cars.map((c) => buildCarMesh(c.color, toCarKind(c.kind)));
     for (const m of this.carMeshes) this.scene.add(m);
     this.carKeys = keys;
